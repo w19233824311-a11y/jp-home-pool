@@ -1,0 +1,71 @@
+name: update-jp-home
+
+on:
+  schedule:
+    # Every 6 hours (UTC), offset from the top of the hour to dodge
+    # GitHub's busiest scheduling slot.
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/update-jp-home.yml"
+      - "scripts/build_clash.py"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-jp-home
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate Japan home-broadband pool
+        run: |
+          python3 scripts/build_clash.py \
+            --country JP \
+            --tcp-only \
+            --top-n 12 \
+            --min-main 3 \
+            --no-ur \
+            --out jp-home.yaml.new
+
+      - name: Validate and extract provider file before replacing the published pool
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          text = open("jp-home.yaml.new", encoding="utf-8").read()
+          # Publish only the proxies section: this file is consumed as a
+          # Mihomo proxy-provider, not as a standalone profile.
+          m = re.search(r"(?ms)^proxies:\n(.*?)^proxy-groups:\n", text)
+          if not m:
+              sys.exit("proxies section not found; keeping previous file")
+          proxies = "proxies:\n" + m.group(1)
+          names = re.findall(r'^\s+- name: "([^"]+)"', proxies, re.M)
+          usable = [n for n in names if "pubvpn" not in n and "备胎" not in n]
+          if "proto: udp" in proxies:
+              sys.exit("UDP node leaked into a TCP-only pool; keeping previous file")
+          if len(usable) < 4:
+              sys.exit(f"only {len(usable)} usable nodes; keeping previous file")
+          open("jp-home.yaml", "w", encoding="utf-8").write(proxies)
+          print(f"ok: {len(names)} nodes, {len(usable)} usable after filters")
+          PY
+          rm jp-home.yaml.new
+
+      - name: Commit if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add jp-home.yaml
+          if git diff --cached --quiet; then
+            echo "pool unchanged"
+          else
+            git commit -m "chore: refresh JP home pool"
+            git push
+          fi
